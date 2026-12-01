@@ -370,7 +370,12 @@ bool FontAtlas::prepareLetterDefinitions(const std::u32string& utf32Text)
                                                   &fallbackFaceInfo);
             if (!bitmap && fallbackFaceInfo)
             {
-                auto fallbackIt = _missingFallbackFonts.find(fallbackFaceInfo->family);
+                // 按 文件路径+face 序号 区分回退字体：.ttc 里的多个 face 共用一个文件，family 名也常常相同
+                std::string faceKey(fallbackFaceInfo->path);
+                faceKey.push_back('#');
+                faceKey.append(std::to_string(fallbackFaceInfo->index));
+
+                auto fallbackIt = _missingFallbackFonts.find(faceKey);
                 if (fallbackIt != _missingFallbackFonts.end())
                 {
                     charRenderer = fallbackIt->second;
@@ -379,7 +384,7 @@ bool FontAtlas::prepareLetterDefinitions(const std::u32string& utf32Text)
                 {
                     charRenderer = FontFreeType::createWithFaceInfo(fallbackFaceInfo, _fontFreeType);
                     if (charRenderer)
-                        _missingFallbackFonts.insert(fallbackFaceInfo->family, charRenderer);
+                        _missingFallbackFonts.insert(faceKey, charRenderer);
                 }
 
                 if (charRenderer)

@@ -147,7 +147,7 @@ protected:
     std::unordered_map<unsigned int, Texture2D*> _atlasTextures;
     std::unordered_map<char32_t, FontLetterDefinition> _letterDefinitions;
 
-    StringMap<FontFreeType*> _missingFallbackFonts; // maybe style no needs?
+    StringMap<FontFreeType*> _missingFallbackFonts;  // key: 字体文件路径#face序号
     std::unordered_map<char32_t, std::pair<FontFreeType*, unsigned int>> _missingGlyphFallbackFonts;
 
     Font* _font                 = nullptr;

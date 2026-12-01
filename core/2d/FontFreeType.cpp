@@ -35,6 +35,8 @@ THE SOFTWARE.
 #include "platform/FileStream.h"
 #include "platform/Application.h"
 
+#include <algorithm>
+
 #include "ft2build.h"
 #include FT_FREETYPE_H
 #include FT_STROKER_H
@@ -101,25 +103,92 @@ static void ft_stream_close_callback(FT_Stream stream)
 
 static IFontEngine* s_FontEngine{nullptr};
 
+// 能否直接用 FT_New_Face 按系统路径打开。这样 FreeType 会把文件映射到内存后关闭句柄，
+// 不会每个 face 都长期占一个文件描述符。
+static bool canOpenFontByOSPath(std::string_view fullPath)
+{
+    if (fullPath.empty() || !FileUtils::getInstance()->isAbsolutePath(fullPath))
+        return false;  // pak 里的文件 fullPathForFilename 返回的是包内相对路径
+#if AX_TARGET_PLATFORM == AX_PLATFORM_ANDROID
+    // Android 的 isAbsolutePath 把 "assets/..." 也算绝对路径，那是 APK 里的文件
+    return fullPath[0] == '/';
+#elif AX_TARGET_PLATFORM == AX_PLATFORM_WIN32
+    // FreeType 在 Windows 上按系统本地编码（ACP）解析路径，只有纯 ASCII 路径能保证打开
+    return std::all_of(fullPath.begin(), fullPath.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; });
+#else
+    return true;
+#endif
+}
+
+bool FontFreeType::openFontFace(std::string_view fontPath, long faceIndex, FT_Face& outFace, FT_Stream& outStream)
+{
+    outFace   = nullptr;
+    outStream = nullptr;
+
+    auto fileUtils = FileUtils::getInstance();
+    auto fullPath  = fileUtils->fullPathForFilename(fontPath);
+    if (fullPath.empty())
+        return false;
+
+    if (canOpenFontByOSPath(fullPath))
+    {
+        if (FT_New_Face(getFTLibrary(), fullPath.c_str(), static_cast<FT_Long>(faceIndex), &outFace) == 0)
+            return true;
+        outFace = nullptr;  // 失败时再试一次文件流
+    }
+
+    // pak / APK 里的字体，以及 Windows 上含非 ASCII 字符的路径，走 FileUtils 文件流
+    auto fs = fileUtils->openFileStream(fullPath, IFileStream::Mode::READ);
+    if (!fs)
+        return false;
+
+    FT_Stream fts           = new FT_StreamRec();
+    fts->read               = ft_stream_read_callback;
+    fts->close              = ft_stream_close_callback;
+    fts->size               = static_cast<unsigned long>(fs->size());
+    fts->descriptor.pointer = fs.release();  // FT_Open_Face 接管，关闭时由 ft_stream_close_callback 释放
+
+    FT_Open_Args args = {};
+    args.flags        = FT_OPEN_STREAM;
+    args.stream       = fts;
+
+    // 失败时 FreeType 已经调用过 close 回调，这里只需要释放 FT_StreamRec
+    if (FT_Open_Face(getFTLibrary(), &args, static_cast<FT_Long>(faceIndex), &outFace) != 0)
+    {
+        outFace = nullptr;
+        delete fts;
+        return false;
+    }
+
+    outStream = fts;
+    return true;
+}
+
+void FontFreeType::closeFontFace(FT_Face face, FT_Stream stream)
+{
+    // FT_Done_Face 会通过 close 回调关闭文件流，之后再释放 FT_StreamRec
+    if (face)
+        FT_Done_Face(face);
+    delete stream;
+}
+
 FontFreeType* FontFreeType::createWithFaceInfo(FontFaceInfo* info, FontFreeType* mainFont)
 {
-    if (stdfs::is_regular_file(info->path))
+    // create our new face for render
+    FT_Face face;
+    FT_Stream stream;
+    if (!openFontFace(info->path, info->index, face, stream))
+        return nullptr;
+
+    FontFreeType* tempFont = new FontFreeType(mainFont->isDistanceFieldEnabled(), mainFont->getOutlineSize());
+    tempFont->_fontStream  = stream;  // 按系统路径打开时为空；否则析构时在 FT_Done_Face 之后释放
+    tempFont->setGlyphCollection(mainFont->_usedGlyphs, mainFont->getGlyphCollection());
+    if (tempFont->initWithFontFace(face, info->path, mainFont->_faceSize))
     {
-        // create our new face for render
-        FT_Face face;
-        auto error = FT_New_Face(getFTLibrary(), info->path.data(), info->face->face_index, &face);
-        if (!error)
-        {
-            FontFreeType* tempFont = new FontFreeType(mainFont->isDistanceFieldEnabled(), mainFont->getOutlineSize());
-            tempFont->setGlyphCollection(mainFont->_usedGlyphs, mainFont->getGlyphCollection());
-            if (tempFont->initWithFontFace(face, info->path, mainFont->_faceSize))
-            {
-                tempFont->autorelease();
-                return tempFont;
-            }
-            delete tempFont;
-        }
+        tempFont->autorelease();
+        return tempFont;
     }
+    delete tempFont;
     return nullptr;
 }
 
@@ -221,12 +290,15 @@ FontFreeType::~FontFreeType()
 
     delete _fontStream;
 
-    auto iter = s_cacheFontData.find(_fontName);
-    if (iter != s_cacheFontData.end())
+    if (_usesSharedFontData)
     {
-        iter->second.referenceCount -= 1;
-        if (iter->second.referenceCount == 0)
-            s_cacheFontData.erase(iter);
+        auto iter = s_cacheFontData.find(_fontName);
+        if (iter != s_cacheFontData.end())
+        {
+            iter->second.referenceCount -= 1;
+            if (iter->second.referenceCount == 0)
+                s_cacheFontData.erase(iter);
+        }
     }
 }
 
@@ -275,6 +347,7 @@ bool FontFreeType::initWithFontPath(std::string_view fontPath, int faceSize)
         }
 
         ++sharableData->referenceCount;
+        _usesSharedFontData = true;
         auto& data = sharableData->data;
         if (data.isNull() ||
             FT_New_Memory_Face(getFTLibrary(), data.getBytes(), static_cast<FT_Long>(data.getSize()), 0, &face))

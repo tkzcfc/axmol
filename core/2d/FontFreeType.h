@@ -120,6 +120,18 @@ public:
 
     static FontFreeType* createWithFaceInfo(FontFaceInfo* info, FontFreeType* mainFont);
 
+    /**
+     * 打开字体文件里的第 faceIndex 个 face，路径按 FileUtils 的规则解析。
+     * 磁盘上的普通文件直接用 FT_New_Face（映射到内存，不长期占用文件描述符），outStream 为空；
+     * pak / APK 里的字体，以及 Windows 上含非 ASCII 字符的路径（FreeType 的 ftsystem 用 CreateFileA），
+     * 改用 FileUtils 文件流，outStream 非空。
+     * 成功后用 closeFontFace 释放。
+     */
+    static bool openFontFace(std::string_view fontPath, long faceIndex, FT_Face& outFace, FT_Stream& outStream);
+
+    /** 释放 openFontFace 打开的 face 和文件流（在引擎模块里 delete，避免跨 dll 释放内存） */
+    static void closeFontFace(FT_Face face, FT_Stream stream);
+
     static void shutdownFreeType();
 
     bool isDistanceFieldEnabled() const { return _distanceFieldEnabled; }
@@ -187,6 +199,9 @@ private:
 
     FT_Face _fontFace;
     FT_Stream _fontStream;
+    // 字体数据来自 s_cacheFontData（非流模式的 initWithFontPath），析构时要减引用计数。
+    // 回退字体和流模式字体不占这个缓存，即使路径和某个主字体相同也不能去减。
+    bool _usesSharedFontData = false;
     FT_Stroker _stroker;
 
     std::string _fontName;
